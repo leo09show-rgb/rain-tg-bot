@@ -9,6 +9,8 @@ const {
   SITE_URL = "https://t2m.co/perabet-t",
   TITLE = "Para Yağmuru!",
   LINK_TEXT = "Pera'da Rain başladı, kaçıran kaybeder!",
+  MIN_TOTAL_TRY = "5000", // bu tutarın (TRY) altındaki rainler Telegram'a gitmez, 0 yazılırsa hepsi gider
+  TRY_RATE, // opsiyonel: 1 USD kaç TRY (TRY dışı para birimlerinde canlı kur alınamazsa yedek)
   PORT = 10000,
 } = process.env;
 
@@ -25,6 +27,60 @@ const E = {
 
 const STABLE = new Set(["USDT", "USDC", "USD", "BUSD", "DAI", "TUSD"]);
 const seen = new Set(); // tekrar eden rainId'leri yoksaymak için
+
+// USD karşılığı: dolar bazlı coinler 1'e 1, diğerleri canlı kurla çevrilir
+let rateCache = { at: 0, rates: null };
+async function getRates() {
+  if (rateCache.rates && Date.now() - rateCache.at < 3600 * 1000) return rateCache.rates;
+  try {
+    const r = await fetch("https://open.er-api.com/v6/latest/USD");
+    const d = await r.json();
+    if (d && d.rates) {
+      rateCache = { at: Date.now(), rates: d.rates };
+      return d.rates;
+    }
+  } catch (e) {
+    console.error("Kur alınamadı", e.message);
+  }
+  return rateCache.rates; // eski önbellek ya da null
+}
+
+async function toUsd(amount, currency) {
+  const x = Number(amount);
+  if (!Number.isFinite(x)) return null;
+  const c = String(currency || "USDT").toUpperCase();
+  if (STABLE.has(c)) return x;
+  const rates = await getRates();
+  const rate = rates?.[c] ?? (c === "TRY" && TRY_RATE ? Number(TRY_RATE) : null);
+  if (!rate) return null;
+  return x / rate;
+}
+
+// Toplam tutarın TRY karşılığı (TRY ise doğrudan, diğerleri kurla)
+async function toTry(amount, currency) {
+  const x = Number(amount);
+  if (!Number.isFinite(x)) return null;
+  const c = String(currency || "USDT").toUpperCase();
+  if (c === "TRY") return x;
+  const usdVal = await toUsd(x, c);
+  if (usdVal === null) return null;
+  const rates = await getRates();
+  const r = rates?.TRY ?? (TRY_RATE ? Number(TRY_RATE) : null);
+  return r ? usdVal * r : null;
+}
+
+async function handleRain(p) {
+  const min = Number(MIN_TOTAL_TRY) || 0;
+  if (min > 0) {
+    const totalTry = await toTry(p.totalAmount, p.currency);
+    if (totalTry === null) {
+      console.warn("TRY karşılığı hesaplanamadı, yine de gönderiliyor");
+    } else if (totalTry < min) {
+      return console.log(`Atlandı: ~${totalTry.toFixed(2)} TRY < ${min} TRY`);
+    }
+  }
+  await sendTelegram(formatMessage(p));
+}
 
 const esc = (s) =>
   String(s ?? "")
@@ -147,7 +203,7 @@ app.post(
       if (seen.size > 1000) seen.delete(seen.values().next().value);
     }
 
-    sendTelegram(formatMessage(p)).catch((e) => console.error(e));
+    handleRain(p).catch((e) => console.error(e));
   }
 );
 
@@ -159,4 +215,4 @@ if (require.main === module) {
   app.listen(PORT, () => console.log("Dinliyor:", PORT));
 }
 
-module.exports = { formatMessage };
+module.exports = { formatMessage, toUsd, toTry };
