@@ -12,6 +12,8 @@ const {
   MIN_TOTAL_TRY = "5000", // bu tutarın (TRY) altındaki rainler Telegram'a gitmez, 0 yazılırsa hepsi gider
   TRY_RATE, // opsiyonel: 1 USD kaç TRY (TRY dışı para birimlerinde canlı kur alınamazsa yedek)
   PORT = 10000,
+  POST_SCHEDULER_URL, // Apps Script /exec adresi (rain sonrası post sayacı için)
+  POST_SCHEDULER_SECRET, // Apps Script Script Properties içindeki SECRET ile aynı
 } = process.env;
 
 // Emojiler: buradan istediğin gibi değiştir
@@ -79,7 +81,27 @@ async function handleRain(p) {
       return console.log(`Atlandı: ~${totalTry.toFixed(2)} TRY < ${min} TRY`);
     }
   }
-  await sendTelegram(formatMessage(p));
+  const sent = await sendTelegram(formatMessage(p));
+  if (sent) await notifyScheduler(p.rainId);
+}
+
+// Rain kanala gittikten sonra Apps Script'e haber verir (45 dk sayacı orada başlar).
+// Hata olursa sadece loglanır, rain mesajını etkilemez.
+async function notifyScheduler(rainId) {
+  if (!POST_SCHEDULER_URL || !POST_SCHEDULER_SECRET) return;
+  try {
+    const res = await fetch(POST_SCHEDULER_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ secret: POST_SCHEDULER_SECRET, rainId: rainId ?? null }),
+      redirect: "follow",
+      signal: AbortSignal.timeout(15000),
+    });
+    const txt = await res.text().catch(() => "");
+    console.log("Post sayacı:", res.status, txt.slice(0, 200));
+  } catch (e) {
+    console.error("Post sayacı başlatılamadı", e.message);
+  }
 }
 
 const esc = (s) =>
@@ -168,8 +190,12 @@ async function sendTelegram(text) {
     }),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) console.error("Telegram hata", res.status, data);
-  else console.log("Telegram'a gitti");
+  if (!res.ok) {
+    console.error("Telegram hata", res.status, data);
+    return false;
+  }
+  console.log("Telegram'a gitti");
+  return true;
 }
 
 const app = express();
